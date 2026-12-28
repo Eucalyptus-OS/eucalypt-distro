@@ -122,7 +122,12 @@ $(INITRAMFS): $(USERLAND_BINS) $(DESKTOP_OUT)
 	mkdir -p build/initramfs_root/bin
 	cp $(USERLAND_BINS) build/initramfs_root/bin/
 	cp $(DESKTOP_OUT) build/initramfs_root/bin/desktop
-	tar --format=ustar -C build/initramfs_root -cf $@ bin
+	if [ -d $(USERLAND_DIR)/src/usr ]; then \
+		mkdir -p build/initramfs_root/usr; \
+		cp -r $(USERLAND_DIR)/src/usr/. build/initramfs_root/usr/; \
+		cp $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LIB)/libm.a $(MLIBC_LIB)/libpthread.a $(MLIBC_LIB)/libutil.a $(MLIBC_LIB)/libssp.a $(MLIBC_LIB)/libssp_nonshared.a $(MLIBC_LIB)/libdl.a $(MLIBC_LIB)/libresolv.a $(MLIBC_LIB)/librt.a build/initramfs_root/usr/lib/ 2>/dev/null || true; \
+	fi
+	tar --format=ustar -C build/initramfs_root -cf $@ .
 	rm -rf build/initramfs_root
 
 # ------- kernel + ISO ----------
@@ -189,12 +194,20 @@ $(ISO): $(KERNEL_BIN) $(LIMINE_BIN) $(INITRAMFS) $(LIMINE_CONF)
 
 mlibc: $(MLIBC_LIB)/libc.a
 
-$(MLIBC_LIB)/libc.a: $(MLIBC_BUILD)/build.ninja
+# mlibc's sysdeps/eucalypt/include/abi/*.h symlinks target ../../../../../kernel/...
+# i.e. a `kernel` directory alongside the `mlibc` directory. In this distro the
+# kernel lives in Eucalypt-Kernel/kernel, so provide that compatibility symlink.
+KERNEL_LINK := kernel
+
+$(KERNEL_LINK):
+	ln -sfn $(KERNEL_DIR)/kernel $@
+
+$(MLIBC_LIB)/libc.a: $(MLIBC_BUILD)/build.ninja $(KERNEL_LINK)
 	ln -sfn $(MLIBC_SRC) $(MLIBC_LINK)
 	PATH="$(CROSS_PREFIX):$$PATH" meson compile -C $(MLIBC_BUILD)
 	meson install -C $(MLIBC_BUILD) --destdir=$(abspath $(MLIBC_STAGE))
 
-$(MLIBC_BUILD)/build.ninja: tools
+$(MLIBC_BUILD)/build.ninja: tools $(KERNEL_LINK)
 	ln -sfn $(MLIBC_SRC) $(MLIBC_LINK)
 	PATH="$(CROSS_PREFIX):$$PATH" meson setup $(MLIBC_BUILD) $(MLIBC_SRC) \
 		--cross-file $(MLIBC_SRC)/crossfile \
@@ -202,8 +215,12 @@ $(MLIBC_BUILD)/build.ninja: tools
 		-Ddefault_library=static \
 		-Duse_freestnd_hdrs=enabled
 
+# GCC's generated match/insn translation units can use ~1 GiB each, so cap
+# toolchain parallelism on low-memory hosts (override with TOOLS_JOBS=N).
+TOOLS_JOBS ?= 2
+
 tools: $(TOOLS_DIR)/gcc-14.1.0/mpfr $(BINUTILS_SYSROFF)
-	$(MAKE) -C $(TOOLS_DIR)
+	$(MAKE) -C $(TOOLS_DIR) JOBS=$(TOOLS_JOBS)
 
 # GCC 14 ships no bundled GMP/MPFR/MPC. Download them into the source tree
 # (like GCC's own `download_prerequisites` helper) once, so `configure`
