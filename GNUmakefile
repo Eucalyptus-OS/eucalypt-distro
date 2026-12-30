@@ -13,6 +13,10 @@
 
 .DEFAULT_GOAL := all
 
+ifeq ($(shell id -u),0)
+$(error Do not run make as root; use your regular user so build files remain writable)
+endif
+
 ROOT := $(CURDIR)
 
 TOOLS_DIR   := tools
@@ -35,12 +39,55 @@ USERLAND_DIR  := eucalypt-userland
 USERLAND_SRC  := $(USERLAND_DIR)/src
 USERLAND_BIN  := build/userland/bin
 
-# The desktop is a separate project with its own GNUmakefile and linker script,
-# so it is driven with $(MAKE) -C and handed our staged toolchain and mlibc.
-DESKTOP_DIR   := eucalypt-desktop
-DESKTOP_SRC   := $(DESKTOP_DIR)/src
-DESKTOP_BIN   := build/desktop
-DESKTOP_OUT   := $(DESKTOP_BIN)/desktop
+# Build Nano-X applications and their shared server against the Eucalypt toolchain.
+MICROWINDOWS_SRC := microwindows/src
+MICROWINDOWS_CONFIG := config/microwindows.config
+MICROWINDOWS_BUILD := build/microwindows
+MICROWINDOWS_OUT := $(MICROWINDOWS_BUILD)/bin/tmterm
+MICROWINDOWS_SERVER := $(MICROWINDOWS_BUILD)/bin/nano-X
+MICROWINDOWS_LAUNCHER := $(MICROWINDOWS_BUILD)/bin/nxstart
+MICROWINDOWS_GAME_NAMES := nxeyes nxroach nxtetris nxmine nxslider nxworld nxtux
+MICROWINDOWS_GAME_BINS := $(addprefix $(MICROWINDOWS_BUILD)/bin/,$(MICROWINDOWS_GAME_NAMES))
+MICROWINDOWS_APP_NAMES := nxclock nxcalc demo-aafont demo-hello nxkbd nxmag
+MICROWINDOWS_APP_BINS := $(addprefix $(MICROWINDOWS_BUILD)/bin/,$(MICROWINDOWS_APP_NAMES))
+MICROWINDOWS_ASSETS := $(addprefix $(MICROWINDOWS_BUILD)/bin/,nxslider.bmp nxworld.map tux.gif)
+MICROWINDOWS_BUILD_NAMES := \
+	nano-X demo-arc demo-blit demo-composite demo-monobitmap demo-dash \
+	demo-polygon demo-region demo-tilestipple demo-grabkey demo-ttfont \
+	demo-font demo-aafont demo-hello nxeyes nxroach nxtetris nxmine \
+	nxslider nxworld nxtux nxmag nxcalc nxclock nxview nxlsclients nxev \
+	nxcal nxsetportrait show-font show-ppm screenshot-ppm nxlaunch \
+	nxsaver nxstart nxkbd nxterm tmterm
+MICROWINDOWS_SOURCES := $(shell find $(MICROWINDOWS_SRC)/drivers \
+	$(MICROWINDOWS_SRC)/engine $(MICROWINDOWS_SRC)/fonts \
+	$(MICROWINDOWS_SRC)/images $(MICROWINDOWS_SRC)/include \
+	$(MICROWINDOWS_SRC)/nanox $(MICROWINDOWS_SRC)/demos/nanox \
+	-type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \
+		-o -name 'Makefile' -o -name '*.rules' \) -print)
+MICROWINDOWS_CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-stack-check \
+	-fno-asynchronous-unwind-tables -mno-red-zone -m64 -mcmodel=small \
+	-D_DEFAULT_SOURCE -I$(MLIBC_INC) \
+	-I$(abspath $(MLIBC_SRC)/options/glibc/include) \
+	-DMW_EUCALYPT \
+	-DBIN_NANOX=\\\"/ram/bin/nano-X\\\"
+MICROWINDOWS_CXXFLAGS := $(MICROWINDOWS_CFLAGS) -fno-exceptions -fno-rtti
+MICROWINDOWS_LDLIBS := $(MLIBC_LIB)/crt1.o \
+	$(shell $(GCC) -print-file-name=crtbegin.o) \
+	$(MLIBC_LIB)/libc.a $(MLIBC_LIB)/libssp_nonshared.a \
+	$(MLIBC_LIB)/libssp.a $(MLIBC_LIB)/libpthread.a $(MLIBC_LIB)/libm.a \
+	$(MLIBC_LIB)/libutil.a $(shell $(GCC) -print-file-name=crtend.o) \
+	-T$(abspath $(USERLAND_SRC)/linker.ld)
+MICROWINDOWS_FLAGS := MW_DIR_SRC=$(abspath $(MICROWINDOWS_SRC)) \
+                      MW_DIR_BIN=$(abspath $(MICROWINDOWS_BUILD)/bin) \
+                      MW_DIR_LIB=$(abspath $(MICROWINDOWS_BUILD)/lib) \
+                      MW_DIR_OBJ=$(abspath $(MICROWINDOWS_BUILD)/obj) \
+                      CONFIG=$(abspath $(MICROWINDOWS_CONFIG)) \
+                      NATIVETOOLSPREFIX=$(CROSS_PREFIX)/$(CROSS)- \
+                      MLIBC_INC=$(MLIBC_INC) MLIBC_LIB=$(MLIBC_LIB) \
+                      CFLAGS="$(MICROWINDOWS_CFLAGS)" \
+                      CXXFLAGS="$(MICROWINDOWS_CXXFLAGS)" \
+                      LDFLAGS="-nostdlib -static -L$(MLIBC_LIB) -z max-page-size=0x1000 -z noexecstack" \
+                      LDLIBS="$(MICROWINDOWS_LDLIBS)"
 
 KERNEL_DIR   := Eucalypt-Kernel
 KERNEL_ARCH  := x86_64
@@ -69,7 +116,7 @@ LIBS := $(MLIBC_LIB)/libc.a $(MLIBC_LIB)/libssp_nonshared.a \
 USERLAND_SRCS := $(filter-out $(USERLAND_SRC)/dso_stub.c,$(wildcard $(USERLAND_SRC)/*.c))
 USERLAND_BINS := $(patsubst $(USERLAND_SRC)/%.c,$(USERLAND_BIN)/%,$(USERLAND_SRCS))
 
-.PHONY: all run sync update clean distclean tools mlibc userland desktop kernel
+.PHONY: all run sync update clean distclean tools mlibc userland microwindows kernel
 
 all: $(ISO)
 
@@ -78,8 +125,8 @@ run: $(ISO) $(OVMF)
 		-M q35,i8042=on \
 		-drive if=pflash,unit=0,format=raw,file=$(OVMF),readonly=on \
 		-cdrom $(ISO) \
-		-display sdl \
-		-m 2G -d int -device isa-debugcon,chardev=debug \
+		-display sdl,show-cursor=off \
+		-m 2G -device isa-debugcon,chardev=debug \
 		-chardev stdio,id=debug
 
 # Pull new commits from every submodule's remote, then build.
@@ -103,29 +150,111 @@ $(USERLAND_BIN)/%: $(USERLAND_SRC)/%.c $(USERLAND_SRC)/linker.ld $(MLIBC_LIB)/li
 	$(STRIP) --strip-debug $@
 	rm -f $@.o
 
-# ------- desktop ----------
+# ------- MicroWindows ----------
 
-desktop: $(DESKTOP_OUT)
+microwindows: $(MICROWINDOWS_OUT)
 
-$(DESKTOP_OUT): $(MLIBC_LIB)/libc.a $(wildcard $(DESKTOP_SRC)/*)
-	$(MAKE) -C $(DESKTOP_DIR) \
-		CROSS_PREFIX=$(CROSS_PREFIX) \
-		MLIBC=$(MLIBC_INSTALL) \
-		BINDIR=$(abspath $(DESKTOP_BIN))
+$(MICROWINDOWS_OUT): GNUmakefile $(LIBS) $(MLIBC_LIB)/crt1.o \
+                     $(USERLAND_SRC)/linker.ld \
+                     $(MICROWINDOWS_SRC)/Makefile \
+                     $(MICROWINDOWS_SRC)/Makefile.rules \
+                     $(MICROWINDOWS_SRC)/Path.rules \
+                     $(MICROWINDOWS_SRC)/Arch.rules \
+                     $(MICROWINDOWS_CONFIG) \
+                     $(MICROWINDOWS_SRC)/Configs/config.linux-fb \
+                     $(MICROWINDOWS_SRC)/images/demos/nanox/nxslider.bmp \
+                     $(MICROWINDOWS_SRC)/images/demos/nanox/nxworld.map \
+                     $(MICROWINDOWS_SRC)/images/demos/nanox/tux.gif \
+                     $(MICROWINDOWS_SOURCES)
+	mkdir -p $(MICROWINDOWS_BUILD)/bin $(MICROWINDOWS_BUILD)/lib $(MICROWINDOWS_BUILD)/obj
+	$(MAKE) -C $(MICROWINDOWS_SRC) $(MICROWINDOWS_FLAGS) default
+	rm -f $(addprefix $(MICROWINDOWS_BUILD)/bin/,$(MICROWINDOWS_BUILD_NAMES)) \
+		$(MICROWINDOWS_BUILD)/obj/demos/nanox/*.o
+	$(MAKE) -j1 -C $(MICROWINDOWS_SRC)/nanox $(MICROWINDOWS_FLAGS) all
+	$(MAKE) -j1 -C $(MICROWINDOWS_SRC)/demos/nanox $(MICROWINDOWS_FLAGS) all
+	$(STRIP) --strip-debug $(addprefix $(MICROWINDOWS_BUILD)/bin/,$(MICROWINDOWS_BUILD_NAMES))
+
+$(MICROWINDOWS_SERVER): $(MICROWINDOWS_OUT)
+	@test -x "$@" || $(MAKE) -j1 -C $(MICROWINDOWS_SRC)/nanox \
+		$(MICROWINDOWS_FLAGS) $(abspath $@)
+
+$(MICROWINDOWS_GAME_BINS) $(MICROWINDOWS_APP_BINS): $(MICROWINDOWS_OUT)
+	@test -x "$@" || $(MAKE) -j1 -C $(MICROWINDOWS_SRC)/demos/nanox \
+		$(MICROWINDOWS_FLAGS) $(abspath $@)
+
+$(MICROWINDOWS_ASSETS): $(MICROWINDOWS_OUT)
+	@test -f "$@" || { echo "Missing Nano-X asset: $@" >&2; exit 1; }
+
+# Stage mlibc's libraries and CRT startup objects for programs such as TCC.
+USERLAND_CRT1 := $(USERLAND_DIR)/src/usr/lib/crt1.o
+$(USERLAND_CRT1): $(MLIBC_LIB)/libc.a $(USERLAND_DIR)/GNUmakefile
+	PATH="$(CROSS_PREFIX):$$PATH" $(MAKE) -C $(USERLAND_DIR) usr \
+		MLIBC=$(MLIBC_INSTALL)
+
+# ------- in-guest TCC runtime ----------
+
+# The prebuilt /ram/usr/bin/tcc (TCC 0.9.27) looks for its runtime archive at
+# /ram/usr/lib/tcc/libtcc1.a. Build that archive from the matching upstream
+# sources with the eucalypt cross compiler so TCC can link programs in-guest.
+TCC_VERSION := 0.9.27
+TCC_RELEASE := 0_9_27
+TCC_SRC     := build/tcc-$(TCC_VERSION)
+TCC_LIBTCC1 := $(TCC_SRC)/libtcc1.a
+TCC_URL     := https://codeload.github.com/TinyCC/tinycc/tar.gz/refs/tags/release_$(TCC_RELEASE)
+
+$(TCC_SRC)/libtcc1.c:
+	@set -eu; \
+	mkdir -p $(TCC_SRC); \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	curl -fLsS $(TCC_URL) -o "$$tmp/tcc.tar.gz"; \
+	tar -xzf "$$tmp/tcc.tar.gz" -C $(TCC_SRC) --strip-components=2 \
+		tinycc-release_$(TCC_RELEASE)/lib/libtcc1.c \
+		tinycc-release_$(TCC_RELEASE)/lib/va_list.c \
+		tinycc-release_$(TCC_RELEASE)/lib/alloca86_64.S \
+		tinycc-release_$(TCC_RELEASE)/lib/alloca86_64-bt.S
+
+$(TCC_LIBTCC1): $(TCC_SRC)/libtcc1.c $(TCC_SRC)/va_list.c \
+                $(TCC_SRC)/alloca86_64.S $(TCC_SRC)/alloca86_64-bt.S \
+                $(MLIBC_LIB)/libc.a
+	@set -eu; \
+	cd $(TCC_SRC); \
+	for f in libtcc1.c va_list.c; do \
+		$(GCC) $(CFLAGS) -I$(MLIBC_INC) -c $$f -o $${f%.c}.o; \
+	done; \
+	for f in alloca86_64.S alloca86_64-bt.S; do \
+		$(GCC) -Wa,--noexecstack -c $$f -o $${f%.S}.o; \
+	done; \
+	$(CROSS_PREFIX)/$(CROSS)-ar rcs libtcc1.a \
+		libtcc1.o va_list.o alloca86_64.o alloca86_64-bt.o
 
 # ------- initramfs ----------
 
 # POSIX ustar archive (what kernel/src/fs/ustar.c parses) of the userland
 # binaries, served to the kernel as its first Limine module. The kernel
 # mounts it at /ram and execs /ram/bin/init.
-$(INITRAMFS): $(USERLAND_BINS) $(DESKTOP_OUT)
+$(INITRAMFS): GNUmakefile $(USERLAND_BINS) $(USERLAND_CRT1) $(MICROWINDOWS_OUT) \
+              $(MICROWINDOWS_SERVER) \
+              $(MICROWINDOWS_LAUNCHER) \
+              $(MICROWINDOWS_GAME_BINS) $(MICROWINDOWS_APP_BINS) \
+              $(MICROWINDOWS_ASSETS) $(TCC_LIBTCC1)
+	rm -rf build/initramfs_root
 	mkdir -p build/initramfs_root/bin
 	cp $(USERLAND_BINS) build/initramfs_root/bin/
-	cp $(DESKTOP_OUT) build/initramfs_root/bin/desktop
+	cp $(MICROWINDOWS_OUT) build/initramfs_root/bin/tmterm
+	cp $(MICROWINDOWS_SERVER) build/initramfs_root/bin/nano-X
+	cp $(MICROWINDOWS_LAUNCHER) build/initramfs_root/bin/nxstart
+	cp $(MICROWINDOWS_GAME_BINS) $(MICROWINDOWS_APP_BINS) build/initramfs_root/bin/
+	mkdir -p build/initramfs_root/images/demos/nanox
+	cp $(MICROWINDOWS_BUILD)/bin/nxslider.bmp build/initramfs_root/bin/
+	cp $(MICROWINDOWS_BUILD)/bin/nxworld.map $(MICROWINDOWS_BUILD)/bin/tux.gif \
+		build/initramfs_root/images/demos/nanox/
 	if [ -d $(USERLAND_DIR)/src/usr ]; then \
 		mkdir -p build/initramfs_root/usr; \
 		cp -r $(USERLAND_DIR)/src/usr/. build/initramfs_root/usr/; \
-		cp $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LIB)/libm.a $(MLIBC_LIB)/libpthread.a $(MLIBC_LIB)/libutil.a $(MLIBC_LIB)/libssp.a $(MLIBC_LIB)/libssp_nonshared.a $(MLIBC_LIB)/libdl.a $(MLIBC_LIB)/libresolv.a $(MLIBC_LIB)/librt.a build/initramfs_root/usr/lib/ 2>/dev/null || true; \
+		mkdir -p build/initramfs_root/usr/lib build/initramfs_root/usr/lib/tcc; \
+		cp $(MLIBC_LIB)/crt1.o $(MLIBC_LIB)/libc.a $(MLIBC_LIB)/libm.a $(MLIBC_LIB)/libpthread.a $(MLIBC_LIB)/libutil.a $(MLIBC_LIB)/libssp.a $(MLIBC_LIB)/libssp_nonshared.a $(MLIBC_LIB)/libdl.a $(MLIBC_LIB)/libresolv.a $(MLIBC_LIB)/librt.a build/initramfs_root/usr/lib/; \
+		cp $(TCC_LIBTCC1) build/initramfs_root/usr/lib/tcc/libtcc1.a; \
 	fi
 	tar --format=ustar -C build/initramfs_root -cf $@ .
 	rm -rf build/initramfs_root
@@ -182,6 +311,7 @@ $(ISO): $(KERNEL_BIN) $(LIMINE_BIN) $(INITRAMFS) $(LIMINE_CONF)
 	   $(KERNEL_DIR)/limine-binary/limine-uefi-cd.bin $(ISO_ROOT)/boot/limine/
 	cp $(KERNEL_DIR)/limine-binary/BOOTX64.EFI \
 	   $(KERNEL_DIR)/limine-binary/BOOTIA32.EFI $(ISO_ROOT)/EFI/BOOT/
+	rm -f $@
 	xorriso -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin \
 		-no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
 		-apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
@@ -202,7 +332,9 @@ KERNEL_LINK := kernel
 $(KERNEL_LINK):
 	ln -sfn $(KERNEL_DIR)/kernel $@
 
-$(MLIBC_LIB)/libc.a: $(MLIBC_BUILD)/build.ninja $(KERNEL_LINK)
+$(MLIBC_LIB)/libc.a: $(MLIBC_BUILD)/build.ninja $(KERNEL_LINK) \
+                     $(MLIBC_SRC)/sysdeps/eucalypt/sysdeps.cpp \
+                     $(MLIBC_SRC)/sysdeps/eucalypt/include/mlibc/sysdeps.hpp
 	ln -sfn $(MLIBC_SRC) $(MLIBC_LINK)
 	PATH="$(CROSS_PREFIX):$$PATH" meson compile -C $(MLIBC_BUILD)
 	meson install -C $(MLIBC_BUILD) --destdir=$(abspath $(MLIBC_STAGE))
@@ -233,11 +365,12 @@ $(TOOLS_DIR)/gcc-14.1.0/mpfr:
 # build fails on sysroff.h. Extract it from the official tarball when absent.
 BINUTILS_SYSROFF := $(TOOLS_DIR)/binutils-2.42/binutils/sysroff.info
 $(BINUTILS_SYSROFF):
-	@tmp=$$(mktemp -d); \
-	curl -sSL https://ftp.gnu.org/gnu/binutils/binutils-2.42.tar.xz -o $$tmp/b.tar.xz; \
-	tar -xf $$tmp/b.tar.xz -C $$tmp binutils-2.42/binutils/sysroff.info; \
-	cp $$tmp/binutils-2.42/binutils/sysroff.info $@; \
-	rm -rf $$tmp
+	@set -eu; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	curl -fLsS https://ftp.gnu.org/gnu/binutils/binutils-2.42.tar.xz -o "$$tmp/b.tar.xz"; \
+	tar -xJf "$$tmp/b.tar.xz" -C "$$tmp" binutils-2.42/binutils/sysroff.info; \
+	cp "$$tmp/binutils-2.42/binutils/sysroff.info" "$@"
 
 # ------- cleanup ----------
 
